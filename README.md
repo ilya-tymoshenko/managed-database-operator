@@ -1,64 +1,119 @@
-# Take-home: ManagedDatabase operator
+# ManagedDatabase Operator
 
-We would much rather see 200 lines you can defend than 2000 you cannot.
+A Kubernetes operator written in Go. Apply a `ManagedDatabase` resource to
+provision a database through the [demo API](provisioner/README.md). The
+operator reports the connection endpoint in `status` and handles cleanup
+when you delete the resource.
 
-The Go controller watches `ManagedDatabase` resources in all namespaces of
-the current cluster. It records each creation attempt in Kubernetes before
-calling the provider, then follows the database by ID. The provider name
-includes the resource UID, so two resources called `orders` in different
-namespaces or created at different times have distinct external names.
-A finalizer keeps the resource visible until cleanup is confirmed.
+[Quick start](#quick-start) · [Failure handling](#failure-handling) · [Design decisions](DECISIONS.md) · [Tests](#tests) · [Recovery](#recovery) · [Assignment](#assignment)
 
-[Run locally](#run-locally) · [Recover a blocked request](#recover-a-blocked-request) · [Design decisions](DECISIONS.md) · [Assignment](#what-you-are-building)
+```console
+$ kubectl get manageddatabase
+NAME     ENGINE     SIZE   STATE   AGE
+orders   postgres   20     Ready   47s
+```
 
-## Run locally
+The provider can create a database and lose the response. To prevent a
+duplicate, the controller records `Creating` in Kubernetes before sending
+the request. If the outcome is uncertain, it pauses that resource in
+`CreateUnknown` while continuing to process others.
 
-Use Go 1.26+, Docker, kind and kubectl. From the repository root, run
-`make up` once. Skip it if the services are running, since it replaces
-the in-memory provider. Check that the current context is `kind-take-home`.
+## Quick start
 
-Run one controller instance per cluster. It watches all namespaces and
-does not use leader election.
+You'll need Go 1.26+, Docker, kind, kubectl and Make. Run one controller
+instance per cluster. It watches all namespaces and has no leader election.
+
+**1. Start the local environment.** Run these commands from the repository
+root. If the cluster and provider are already running, skip `make up`.
+Repeating it replaces the in-memory provider and erases its data.
 
 ```sh
+make up
 make check
+kubectl config current-context  # expected: kind-take-home
+```
+
+**2. Install the [CRD](config/crd.yaml) and start the controller.**
+Keep this terminal open through deletion.
+
+```sh
 kubectl apply -f config/crd.yaml
 kubectl wait --for=condition=Established crd/manageddatabases.demo.example.com
 go run .
 ```
 
-In another terminal, apply the [orders example](#what-you-are-building).
-The CRD limits `spec.engine` to 1–64 characters because the controller
-also copies the engine name into `status`.
+**3. Request a database in a second terminal.** The CRD limits
+`spec.engine` to 1–64 characters because the controller also copies the
+engine name into `status`.
 
 ```sh
-kubectl get manageddatabase -o wide -w   # Ctrl+C stops the watch
+kubectl apply -f - <<'YAML'
+apiVersion: demo.example.com/v1alpha1
+kind: ManagedDatabase
+metadata:
+  name: orders
+spec:
+  engine: postgres
+  sizeGB: 20
+YAML
+
+kubectl get manageddatabase orders -o wide -w
+```
+
+Provisioning normally takes 20–60 seconds. Press Ctrl+C to stop the watch.
+Wide output includes the endpoint and requested settings. For a blocked
+or failed request, check `status.message` with the command below.
+
+```sh
 kubectl describe manageddatabase orders
+```
+
+**4. Delete the database.** The [controller](controller.go) keeps a
+finalizer on the resource until it can confirm cleanup. If the resource
+stays in `CreateUnknown`, follow the [recovery steps](#recovery).
+
+```sh
 kubectl delete manageddatabase orders --wait=false
+```
+
+<details>
+<summary>Use a different provider address</summary>
+
+The default is `http://localhost:8080`. To override it, run
+`go run . -api http://127.0.0.1:8081`. The [HTTP client](database.go)
+adds `/databases` and rejects paths, credentials, queries and fragments.
+Use the same provider across restarts. A valid URL can still point to
+a different provider.
+
+</details>
+
+## Failure handling
+
+| Event | Controller behavior |
+| --- | --- |
+| Connection fails before POST or the provider returns 503 | Records `Pending` and retries. The provider sends 503 before processing the request. |
+| The create response is lost or the process restarts in `Creating` without an ID | Blocks another POST and reports `CreateUnknown`. |
+| Kubernetes is unreachable after a successful POST | Keeps the ID in memory and retries the status write. Keep the controller running until the write succeeds. |
+| The requested engine or size changes | Preserves the database and endpoint. Reports the actual settings and explains the mismatch in `status.message`. |
+| Deletion fails or a route returns an unexpected 404 | Retains the finalizer and retries. Check the provider address and routing. |
+
+See [Design decisions](DECISIONS.md) for the retry rules, remaining risks
+and the proposed provider API change.
+
+## Tests
+
+The [controller tests](controller_test.go) use a fake Kubernetes client
+and local HTTP servers. They run without a cluster or a running provider.
+
+```sh
 go test ./...
 ```
 
-Keep the controller running through deletion. `ENGINE` and `SIZE` show the
-last confirmed values. Wide output adds the endpoint and requested values.
-Check `status.message` for unsupported changes or stale observations.
+## Recovery
 
-The default provider is `http://localhost:8080`. For another address, run
-`go run . -api http://127.0.0.1:8081`. Supply an HTTP or HTTPS URL with a
-host and optional port. The controller adds `/databases` itself and rejects
-paths, credentials, queries and fragments before connecting to Kubernetes.
-Keep the same provider across restarts. URL validation cannot identify
-a different provider running at a valid address.
-
-If `status.message` reports an unexpected HTTP 404, check the address and
-routing. During deletion the controller keeps the finalizer and retries
-until the provider confirms deletion or reports that the known ID is missing.
-
-## Recover a blocked request
-
-If Kubernetes goes down after creation, keep the controller running.
-It holds the returned ID in memory and retries the status write. After a
-provider 503, it can also recover a `Pending` write if the connection to
-Kubernetes failed before sending it. Restarting loses unsaved results.
+If Kubernetes goes down, **keep the controller running**. It retries
+writing a known ID or a `Pending` update that failed to connect.
+Restarting loses unsaved results.
 
 If `CreateUnknown` persists, stop all controller instances. Compare the
 expected external name below with the controller logs and provider records.
@@ -75,7 +130,7 @@ resource blocked and contact the provider. Choose only the confirmed case.
 
 **The provider confirms the ID.** Replace the placeholder with that ID.
 On restart the controller checks the full external name before using the database.
-A pending deletion will delete it.
+If deletion is pending, the controller will delete the verified database.
 
 ```sh
 kubectl patch manageddatabase orders --subresource=status --type=json -p='[
@@ -98,7 +153,12 @@ kubectl patch manageddatabase orders --subresource=status --type=json -p='[
 
 Restart with `go run .` using the same provider address.
 
----
+## Assignment
+
+<details>
+<summary>View the take-home brief and acceptance criteria</summary>
+
+We would much rather see 200 lines you can defend than 2000 you cannot.
 
 ## What you are building
 
@@ -203,3 +263,4 @@ welcome but not required.
 
 Use whatever you like. 
 
+</details>
