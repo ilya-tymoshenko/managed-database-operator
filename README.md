@@ -37,14 +37,24 @@ go test ./...
 Keep the controller running through deletion. `ENGINE` and `SIZE` show the
 last confirmed values. Wide output adds the endpoint and requested values.
 Check `status.message` for unsupported changes or stale observations.
-The provider defaults to `http://localhost:8080`. Use `-api` to select a
-different address before creating resources.
+
+The default provider is `http://localhost:8080`. For another address, run
+`go run . -api http://127.0.0.1:8081`. Supply an HTTP or HTTPS URL with a
+host and optional port. The controller adds `/databases` itself and rejects
+paths, credentials, queries and fragments before connecting to Kubernetes.
+Keep the same provider across restarts. URL validation cannot identify
+a different provider running at a valid address.
+
+If `status.message` reports an unexpected HTTP 404, check the address and
+routing. During deletion the controller keeps the finalizer and retries
+until the provider confirms deletion or reports that the known ID is missing.
 
 ## Recover a blocked request
 
 If Kubernetes goes down after creation, keep the controller running.
-It holds the returned ID in memory and retries the status write when
-Kubernetes is reachable. Restarting before the write succeeds loses that copy.
+It holds the returned ID in memory and retries the status write. After a
+provider 503, it can also recover a `Pending` write if the connection to
+Kubernetes failed before sending it. Restarting loses unsaved results.
 
 If `CreateUnknown` persists, stop all controller instances. Compare the
 expected external name below with the controller logs and provider records.
