@@ -161,8 +161,6 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 		next = db.Status
 		next.Message = "Cannot refresh database. Showing last known state, retrying."
 		delay = retryDelay
-	case actual.ID != id:
-		return ctrl.Result{}, fmt.Errorf("requested %s, received %s", id, actual.ID)
 	case actual.State == "PROVISIONING":
 		next.State = provisioning
 		delay = retryDelay

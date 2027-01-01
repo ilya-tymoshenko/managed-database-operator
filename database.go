@@ -53,7 +53,14 @@ func (p *provisioner) create(ctx context.Context, name string, spec databaseSpec
 }
 
 func (p *provisioner) get(ctx context.Context, id string) (database, error) {
-	return p.request(ctx, http.MethodGet, p.baseURL+"/"+url.PathEscape(id), nil, http.StatusOK)
+	db, err := p.request(ctx, http.MethodGet, p.baseURL+"/"+url.PathEscape(id), nil, http.StatusOK)
+	if err != nil {
+		return database{}, err
+	}
+	if db.ID != id || db.Engine == "" || db.SizeGB <= 0 || (db.State == "READY" && db.Endpoint == "") {
+		return database{}, fmt.Errorf("invalid provisioner response for %s", id)
+	}
+	return db, nil
 }
 
 func (p *provisioner) delete(ctx context.Context, id string) error {
