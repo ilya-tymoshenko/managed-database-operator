@@ -1,6 +1,7 @@
 package main
 
 import (
+	"context"
 	"encoding/json"
 	"fmt"
 	"net/http"
@@ -13,6 +14,7 @@ import (
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
+	"sigs.k8s.io/controller-runtime/pkg/client/interceptor"
 )
 
 func testAPI(t *testing.T, handler http.HandlerFunc) *provisioner {
@@ -124,6 +126,40 @@ func TestCreateRetriesAfter503(t *testing.T) {
 		t.Fatal(err)
 	}
 	if posts.Load() != 2 || db.Status.ExternalID != "db-1" {
+		t.Fatalf("posts=%d status=%+v", posts.Load(), db.Status)
+	}
+}
+
+func TestCreateIDSurvivesStatusWriteFailures(t *testing.T) {
+	r, db := testController(databaseStatus{})
+	var posts atomic.Int32
+	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
+		posts.Add(1)
+		w.WriteHeader(http.StatusCreated)
+		fmt.Fprint(w, `{"id":"db-1","name":"orders-uid-1","engine":"postgres","sizeGB":20}`)
+	})
+	unavailable := true
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if unavailable && obj.(*ManagedDatabase).Status.ExternalID != "" {
+				return apierrors.NewServiceUnavailable("cannot save ID")
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
+
+	key := client.ObjectKeyFromObject(db)
+	for range 2 {
+		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); !apierrors.IsServiceUnavailable(err) {
+			t.Fatalf("expected a failed status write, got %v", err)
+		}
+	}
+	unavailable = false
+	reconcileOnce(t, r, db)
+	if err := r.Get(t.Context(), key, db); err != nil {
+		t.Fatal(err)
+	}
+	if posts.Load() != 1 || db.Status.ExternalID != "db-1" || db.Status.State != stateProvisioning {
 		t.Fatalf("posts=%d status=%+v", posts.Load(), db.Status)
 	}
 }

@@ -5,23 +5,22 @@ import (
 	"fmt"
 	"net/http"
 	"strings"
+	"sync"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/apimachinery/pkg/util/wait"
+	"k8s.io/apimachinery/pkg/types"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
-	finalizer        = "demo.example.com/database-cleanup"
-	retryDelay       = 5 * time.Second
-	refreshInterval  = 30 * time.Second
-	saveTimeout      = 10 * time.Second
-	initialSaveDelay = 100 * time.Millisecond
-	maxSaveDelay     = time.Second
+	finalizer          = "demo.example.com/database-cleanup"
+	retryDelay         = 5 * time.Second
+	refreshInterval    = 30 * time.Second
+	statusWriteTimeout = 10 * time.Second
 
 	statePending       = "Pending"
 	stateCreating      = "Creating"
@@ -63,16 +62,35 @@ func (db *ManagedDatabase) DeepCopyObject() runtime.Object {
 	return &out
 }
 
+type createResult struct {
+	uid    types.UID
+	status databaseStatus
+}
+
 type reconciler struct {
 	client.Client
-	api *provisioner
+	api     *provisioner
+	unsaved sync.Map // client.ObjectKey -> createResult
 }
 
 func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Result, error) {
 	var db ManagedDatabase
 	if err := r.Get(ctx, req.NamespacedName, &db); err != nil {
+		if apierrors.IsNotFound(err) {
+			r.unsaved.Delete(req.NamespacedName)
+		}
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
+
+	// Recover the ID before handling deletion or interpreting Creating as a crash.
+	if value, ok := r.unsaved.LoadAndDelete(req.NamespacedName); ok {
+		result := value.(createResult)
+		if result.uid == db.UID && db.Status.ExternalID == "" &&
+			(db.Status.State == stateCreating || db.Status.State == stateCreateUnknown) {
+			return r.saveCreateResult(ctx, &db, result.status)
+		}
+	}
+
 	if !db.DeletionTimestamp.IsZero() {
 		if !controllerutil.ContainsFinalizer(&db, finalizer) {
 			return ctrl.Result{}, nil
@@ -145,47 +163,25 @@ func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Resu
 		return r.block(ctx, db, "Creation may have succeeded. Verify the outcome with the provider.")
 	}
 
-	if err := r.saveCreateResult(ctx, db, next); err != nil {
+	return r.saveCreateResult(ctx, db, next)
+}
+
+func (r *reconciler) saveCreateResult(ctx context.Context, db *ManagedDatabase, next databaseStatus) (ctrl.Result, error) {
+	ctx, cancel := context.WithTimeout(ctx, statusWriteTimeout)
+	defer cancel()
+
+	if err := r.setStatus(ctx, db, next); err != nil {
+		// Replaying an uncertain Pending write could authorize a second POST.
+		// A conflict guarantees the write failed. The same ID is safe to retry.
+		if next.ExternalID != "" || apierrors.IsConflict(err) {
+			r.unsaved.Store(client.ObjectKeyFromObject(db), createResult{uid: db.UID, status: next})
+		}
 		return ctrl.Result{}, err
 	}
-	if next.State == stateFailed {
+	if next.State == stateFailed && db.DeletionTimestamp.IsZero() {
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: retryDelay}, nil
-}
-
-func (r *reconciler) saveCreateResult(ctx context.Context, db *ManagedDatabase, next databaseStatus) error {
-	ctx, cancel := context.WithTimeout(ctx, saveTimeout)
-	defer cancel()
-
-	backoff := wait.Backoff{Duration: initialSaveDelay, Factor: 2, Steps: 4, Cap: maxSaveDelay}
-	return backoff.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {
-		var latest ManagedDatabase
-		err := r.Get(ctx, client.ObjectKeyFromObject(db), &latest)
-		if apierrors.IsNotFound(err) {
-			return true, nil
-		}
-		if err != nil {
-			return false, nil
-		}
-		if latest.UID != db.UID || latest.Status.ExternalID != "" {
-			return true, nil
-		}
-		if latest.Status.State != stateCreating && latest.Status.State != stateCreateUnknown {
-			return true, nil
-		}
-
-		err = r.setStatus(ctx, &latest, next)
-		if err == nil {
-			return true, nil
-		}
-		// A lost Pending write may already have enabled a new POST. Only a
-		// conflict proves the write failed. Saving the same ID is safe to retry.
-		if next.ExternalID == "" && !apierrors.IsConflict(err) {
-			return false, err
-		}
-		return false, nil
-	})
 }
 
 func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
