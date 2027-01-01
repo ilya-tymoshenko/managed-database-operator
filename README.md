@@ -2,6 +2,49 @@
 
 We would much rather see 200 lines you can defend than 2000 you cannot.
 
+## Run the operator
+
+Use Go 1.26 or newer, Docker, kind and kubectl. From the repository root:
+
+```sh
+make up              # first start only, rerunning replaces the in-memory API
+make check
+kubectl apply -f config/crd.yaml
+kubectl wait --for=condition=Established crd/manageddatabases.demo.example.com
+go run .
+```
+
+If the cluster and API are already up, skip `make up` and check that the
+current context is `kind-take-home`. The operator watches all namespaces.
+Use `go run . -api http://localhost:8081` for a different provider address.
+
+In a second terminal, apply the `orders` example below, then run:
+
+```sh
+kubectl get manageddatabase -o wide -w   # Ctrl+C to stop watching
+kubectl describe manageddatabase orders
+kubectl delete manageddatabase orders --wait=false
+go test ./...
+```
+
+Keep the controller running through deletion. `SIZE` is the requested size.
+Check `status.message` for changes the provider cannot apply.
+
+**If you see `CreateUnknown`**, stop the controller. The provider cannot
+look up a lost ID by name. For this demo, check the [diagnostic endpoint](provisioner/README.md#diagnostics)
+and provider logs. Only patch a verified ID belonging to this request.
+Restarting with a pending deletion will delete that database.
+
+```sh
+kubectl patch manageddatabase orders --subresource=status --type=merge \
+  -p '{"status":{"externalID":"<verified-id>"}}'
+```
+
+Restart with `go run .` to resume. If ownership is uncertain, leave the
+resource blocked and ask the provider to investigate.
+
+See [DECISIONS.md](DECISIONS.md) for retry and deletion policies.
+
 ## What you are building
 
 This repository contains a running "provisioning API": a fake external service
