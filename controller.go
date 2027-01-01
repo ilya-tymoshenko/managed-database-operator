@@ -189,7 +189,7 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 	actual, err := r.api.get(ctx, id)
 	deleting := !db.DeletionTimestamp.IsZero()
 	unverified := db.Status.State == stateCreateUnknown || db.Status.State == stateCreating
-	if err == apiError(http.StatusNotFound) {
+	if err == errDatabaseNotFound {
 		if unverified {
 			return r.block(ctx, db, "Recovery ID was not found. Verify the ID with the provider.")
 		}
@@ -255,7 +255,7 @@ func (r *reconciler) deleteDatabase(ctx context.Context, db *ManagedDatabase, ne
 	}
 
 	err := r.api.delete(ctx, next.ExternalID)
-	if err == nil || err == apiError(http.StatusNotFound) {
+	if err == nil || err == errDatabaseNotFound {
 		return r.finishDeletion(ctx, db)
 	}
 	next.Message = "External deletion failed. Retrying."

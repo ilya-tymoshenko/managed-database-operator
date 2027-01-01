@@ -21,7 +21,11 @@ func testAPI(t *testing.T, handler http.HandlerFunc) *provisioner {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
-	return newProvisioner(server.URL)
+	api, err := newProvisioner(server.URL)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return api
 }
 
 func testController(status databaseStatus) (*reconciler, *ManagedDatabase) {
@@ -166,30 +170,41 @@ func TestCreateIDSurvivesStatusWriteFailures(t *testing.T) {
 
 func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 	var calls atomic.Int32
+	var reads atomic.Int32
 	r, db := testController(databaseStatus{State: stateReady, ExternalID: "db-1"})
 	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodGet && req.URL.Path == "/databases/db-1" {
+			if reads.Add(1) == 1 {
+				http.NotFound(w, req)
+				return
+			}
 			fmt.Fprint(w, `{"id":"db-1","name":"orders-uid-1","engine":"postgres","sizeGB":20,"state":"PROVISIONING"}`)
 			return
 		}
 		if req.Method != http.MethodDelete || req.URL.Path != "/databases/db-1" {
 			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 		}
-		if calls.Add(1) == 1 {
+		switch calls.Add(1) {
+		case 1:
 			w.WriteHeader(http.StatusServiceUnavailable)
-			return
+		case 2:
+			http.NotFound(w, req)
+		default:
+			w.WriteHeader(http.StatusNotFound)
+			fmt.Fprint(w, `{"error":"no such database"}`)
 		}
-		w.WriteHeader(http.StatusNotFound)
 	})
 	if err := r.Delete(t.Context(), db); err != nil {
 		t.Fatal(err)
 	}
-	if reconcileOnce(t, r, db).RequeueAfter <= 0 {
-		t.Fatal("expected a delayed retry")
+	for range 3 {
+		if reconcileOnce(t, r, db).RequeueAfter <= 0 {
+			t.Fatal("expected a retry until absence is confirmed")
+		}
 	}
 	reconcileOnce(t, r, db)
 	err := r.Get(t.Context(), client.ObjectKeyFromObject(db), db)
-	if !apierrors.IsNotFound(err) || calls.Load() != 2 {
+	if !apierrors.IsNotFound(err) || calls.Load() != 3 {
 		t.Fatalf("delete calls=%d, get error=%v", calls.Load(), err)
 	}
 }

@@ -10,6 +10,7 @@ import (
 	"net"
 	"net/http"
 	"net/url"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -29,16 +30,29 @@ type provisioner struct {
 	client  http.Client
 }
 
-func newProvisioner(baseURL string) *provisioner {
+func newProvisioner(baseURL string) (*provisioner, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" ||
+		u.User != nil || (u.Path != "" && u.Path != "/") || strings.ContainsAny(baseURL, "?#") {
+		return nil, errors.New("expected an HTTP or HTTPS origin such as http://localhost:8080")
+	}
+	if port := u.Port(); port != "" || strings.HasSuffix(u.Host, ":") {
+		if n, err := strconv.ParseUint(port, 10, 16); err != nil || n == 0 {
+			return nil, errors.New("invalid port")
+		}
+	}
+	u.Path = "/databases"
 	return &provisioner{
-		baseURL: strings.TrimRight(baseURL, "/") + "/databases",
+		baseURL: u.String(),
 		client: http.Client{
 			Timeout: requestTimeout,
 			// A redirect could replay a non-idempotent POST.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
-	}
+	}, nil
 }
+
+var errDatabaseNotFound = errors.New("no such database")
 
 type apiError int
 
@@ -93,6 +107,15 @@ func (p *provisioner) request(ctx context.Context, method, target string, body i
 	}
 	defer resp.Body.Close()
 
+	// A missing route also returns 404. Only the provider can confirm absence.
+	if resp.StatusCode == http.StatusNotFound {
+		var reply struct {
+			Error string `json:"error"`
+		}
+		if json.NewDecoder(resp.Body).Decode(&reply) == nil && reply.Error == errDatabaseNotFound.Error() {
+			return db, errDatabaseNotFound
+		}
+	}
 	if resp.StatusCode != want {
 		return db, apiError(resp.StatusCode)
 	}

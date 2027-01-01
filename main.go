@@ -25,8 +25,12 @@ func databaseScheme() *runtime.Scheme {
 }
 
 func main() {
-	api := flag.String("api", "http://localhost:8080", "Provisioning API base URL")
+	address := flag.String("api", "http://localhost:8080", "Provisioning API URL without a path")
 	flag.Parse()
+	api, err := newProvisioner(*address)
+	if err != nil {
+		log.Fatalf("invalid -api: %v", err)
+	}
 	ctrl.SetLogger(logr.FromSlogHandler(slog.Default().Handler()))
 	mgr, err := ctrl.NewManager(ctrl.GetConfigOrDie(), ctrl.Options{
 		Scheme:  databaseScheme(),
@@ -38,7 +42,7 @@ func main() {
 		log.Fatal(err)
 	}
 
-	r := &reconciler{Client: mgr.GetClient(), api: newProvisioner(*api)}
+	r := &reconciler{Client: mgr.GetClient(), api: api}
 	// Our own status updates must not bypass the retry delay after a 503.
 	changes := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		old, next := e.ObjectOld, e.ObjectNew
