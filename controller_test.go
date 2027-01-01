@@ -46,7 +46,7 @@ func TestAmbiguousCreateIsNeverRepeated(t *testing.T) {
 		wantPosts          int32
 	}{
 		{"lost response", "", 1},
-		{"restart during create", creating, 0},
+		{"restart during create", stateCreating, 0},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
@@ -59,7 +59,7 @@ func TestAmbiguousCreateIsNeverRepeated(t *testing.T) {
 			if err := r.Get(t.Context(), client.ObjectKeyFromObject(db), db); err != nil {
 				t.Fatal(err)
 			}
-			if posts.Load() != tc.wantPosts || db.Status.State != unknown || len(db.Finalizers) == 0 {
+			if posts.Load() != tc.wantPosts || db.Status.State != stateCreateUnknown || len(db.Finalizers) == 0 {
 				t.Fatalf("posts=%d status=%+v finalizers=%v", posts.Load(), db.Status, db.Finalizers)
 			}
 		})
@@ -90,7 +90,7 @@ func TestCreateRetriesAfter503(t *testing.T) {
 
 func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 	var calls atomic.Int32
-	r, db := testController(t, databaseStatus{State: ready, ExternalID: "db-1"}, func(w http.ResponseWriter, req *http.Request) {
+	r, db := testController(t, databaseStatus{State: stateReady, ExternalID: "db-1"}, func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodDelete || req.URL.Path != "/databases/db-1" {
 			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 		}

@@ -2,30 +2,33 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
-	"net"
 	"net/http"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
-	"k8s.io/client-go/util/retry"
+	"k8s.io/apimachinery/pkg/util/wait"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	"sigs.k8s.io/controller-runtime/pkg/controller/controllerutil"
 )
 
 const (
-	finalizer    = "demo.example.com/database-cleanup"
-	retryDelay   = 5 * time.Second
-	pending      = "Pending"
-	creating     = "Creating"
-	unknown      = "CreateUnknown"
-	provisioning = "Provisioning"
-	failed       = "Failed"
-	ready        = "Ready"
-	deleting     = "Deleting"
+	finalizer        = "demo.example.com/database-cleanup"
+	retryDelay       = 5 * time.Second
+	refreshInterval  = 30 * time.Second
+	saveTimeout      = 10 * time.Second
+	initialSaveDelay = 100 * time.Millisecond
+	maxSaveDelay     = time.Second
+
+	statePending       = "Pending"
+	stateCreating      = "Creating"
+	stateCreateUnknown = "CreateUnknown"
+	stateProvisioning  = "Provisioning"
+	stateFailed        = "Failed"
+	stateReady         = "Ready"
+	stateDeleting      = "Deleting"
 )
 
 type ManagedDatabase struct {
@@ -75,9 +78,9 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return r.observe(ctx, &db)
 	}
 	switch db.Status.State {
-	case "", pending:
+	case "", statePending:
 		return r.create(ctx, &db)
-	case creating:
+	case stateCreating:
 		return ctrl.Result{}, r.setStatus(ctx, &db, uncertainCreation())
 	default:
 		return ctrl.Result{}, nil
@@ -94,28 +97,27 @@ func (r *reconciler) setStatus(ctx context.Context, db *ManagedDatabase, next da
 
 func uncertainCreation() databaseStatus {
 	return databaseStatus{
-		State:   unknown,
+		State:   stateCreateUnknown,
 		Message: "Creation may have succeeded. Verify the database with the provider before taking further action.",
 	}
 }
 
 func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
 	// Only the writer that wins this resourceVersion check may send the POST.
-	if err := r.setStatus(ctx, db, databaseStatus{State: creating}); err != nil {
+	if err := r.setStatus(ctx, db, databaseStatus{State: stateCreating}); err != nil {
 		return ctrl.Result{}, err
 	}
 
 	created, err := r.api.create(ctx, db.Name, db.Spec)
-	var op *net.OpError
 	var next databaseStatus
 	switch {
 	case err == nil:
 		ctrl.LoggerFrom(ctx).Info("Created database", "id", created.ID)
-		next = databaseStatus{State: provisioning, ExternalID: created.ID}
-	case err == apiError(http.StatusServiceUnavailable), errors.As(err, &op) && op.Op == "dial":
-		next = databaseStatus{State: pending, Message: "Provisioner unavailable. Retrying."}
+		next = databaseStatus{State: stateProvisioning, ExternalID: created.ID}
+	case canRetryCreate(err):
+		next = databaseStatus{State: statePending, Message: "Provisioner unavailable. Retrying."}
 	case err == apiError(http.StatusBadRequest):
-		next = databaseStatus{State: failed, Message: err.Error()}
+		next = databaseStatus{State: stateFailed, Message: err.Error()}
 	default:
 		ctrl.LoggerFrom(ctx).Error(err, "Creation outcome unknown")
 		return ctrl.Result{}, r.setStatus(ctx, db, uncertainCreation())
@@ -124,26 +126,43 @@ func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Resu
 	if err := r.saveCreateResult(ctx, db, next); err != nil {
 		return ctrl.Result{}, err
 	}
-	if next.State == failed {
+	if next.State == stateFailed {
 		return ctrl.Result{}, nil
 	}
 	return ctrl.Result{RequeueAfter: retryDelay}, nil
 }
 
 func (r *reconciler) saveCreateResult(ctx context.Context, db *ManagedDatabase, next databaseStatus) error {
-	// Retry saving an ID, but never replay a Pending write whose outcome is unknown.
-	retryable := func(err error) bool {
-		return ctx.Err() == nil && (next.ExternalID != "" || apierrors.IsConflict(err))
-	}
-	return retry.OnError(retry.DefaultBackoff, retryable, func() error {
+	ctx, cancel := context.WithTimeout(ctx, saveTimeout)
+	defer cancel()
+
+	backoff := wait.Backoff{Duration: initialSaveDelay, Factor: 2, Steps: 4, Cap: maxSaveDelay}
+	return backoff.DelayFunc().Until(ctx, true, true, func(ctx context.Context) (bool, error) {
 		var latest ManagedDatabase
-		if err := r.Get(ctx, client.ObjectKeyFromObject(db), &latest); err != nil {
-			return err
+		err := r.Get(ctx, client.ObjectKeyFromObject(db), &latest)
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		if err != nil {
+			return false, nil
 		}
 		if latest.UID != db.UID || latest.Status.ExternalID != "" {
-			return nil
+			return true, nil
 		}
-		return r.setStatus(ctx, &latest, next)
+		if latest.Status.State != stateCreating && latest.Status.State != stateCreateUnknown {
+			return true, nil
+		}
+
+		err = r.setStatus(ctx, &latest, next)
+		if err == nil {
+			return true, nil
+		}
+		// A lost Pending write may already have enabled a new POST. Only a
+		// conflict proves the write failed. Saving the same ID is safe to retry.
+		if next.ExternalID == "" && !apierrors.IsConflict(err) {
+			return false, err
+		}
+		return false, nil
 	})
 }
 
@@ -151,24 +170,24 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 	id := db.Status.ExternalID
 	actual, err := r.api.get(ctx, id)
 	next := databaseStatus{ExternalID: id}
-	delay := 30 * time.Second
+	delay := refreshInterval
 
 	switch {
 	case err == apiError(http.StatusNotFound):
-		next.State = failed
+		next.State = stateFailed
 		next.Message = "External database no longer exists."
 	case err != nil:
 		next = db.Status
 		next.Message = "Cannot refresh database. Showing last known state, retrying."
 		delay = retryDelay
 	case actual.State == "PROVISIONING":
-		next.State = provisioning
+		next.State = stateProvisioning
 		delay = retryDelay
 	case actual.State == "READY":
-		next.State = ready
+		next.State = stateReady
 		next.Endpoint = actual.Endpoint
 	case actual.State == "FAILED":
-		next.State = failed
+		next.State = stateFailed
 		next.Message = "Provisioner failed to create the database."
 	default:
 		return ctrl.Result{}, fmt.Errorf("unexpected database state %q", actual.State)
@@ -193,8 +212,8 @@ func (r *reconciler) finalize(ctx context.Context, db *ManagedDatabase) (ctrl.Re
 
 	status := db.Status
 	if status.ExternalID != "" {
-		if status.State != deleting {
-			status = databaseStatus{State: deleting, ExternalID: status.ExternalID}
+		if status.State != stateDeleting {
+			status = databaseStatus{State: stateDeleting, ExternalID: status.ExternalID}
 			if err := r.setStatus(ctx, db, status); err != nil {
 				return ctrl.Result{}, err
 			}
@@ -207,8 +226,8 @@ func (r *reconciler) finalize(ctx context.Context, db *ManagedDatabase) (ctrl.Re
 			}
 			return ctrl.Result{RequeueAfter: retryDelay}, nil
 		}
-	} else if status.State == creating || status.State == unknown {
-		status.State = unknown
+	} else if status.State == stateCreating || status.State == stateCreateUnknown {
+		status.State = stateCreateUnknown
 		status.Message = "Deletion blocked. Verify creation with the provider and recover the database ID."
 		return ctrl.Result{}, r.setStatus(ctx, db, status)
 	}

@@ -4,13 +4,17 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
+	"net"
 	"net/http"
 	"net/url"
 	"strings"
 	"time"
 )
+
+const requestTimeout = 5 * time.Second
 
 type database struct {
 	databaseSpec
@@ -28,7 +32,7 @@ func newProvisioner(baseURL string) *provisioner {
 	return &provisioner{
 		baseURL: strings.TrimRight(baseURL, "/") + "/databases",
 		client: http.Client{
-			Timeout: 5 * time.Second,
+			Timeout: requestTimeout,
 			// A redirect could replay a non-idempotent POST.
 			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 		},
@@ -39,6 +43,11 @@ type apiError int
 
 func (e apiError) Error() string {
 	return fmt.Sprintf("provisioner returned HTTP %d (%s)", e, http.StatusText(int(e)))
+}
+
+func canRetryCreate(err error) bool {
+	var op *net.OpError
+	return err == apiError(http.StatusServiceUnavailable) || (errors.As(err, &op) && op.Op == "dial")
 }
 
 func (p *provisioner) create(ctx context.Context, name string, spec databaseSpec) (database, error) {

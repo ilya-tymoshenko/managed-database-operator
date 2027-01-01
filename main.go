@@ -42,7 +42,7 @@ func main() {
 	// Our own status updates must not bypass the retry delay after a 503.
 	changes := predicate.Funcs{UpdateFunc: func(e event.UpdateEvent) bool {
 		old, next := e.ObjectOld, e.ObjectNew
-		return old.GetGeneration() != next.GetGeneration() ||
+		return old.GetUID() != next.GetUID() || old.GetGeneration() != next.GetGeneration() ||
 			!old.GetDeletionTimestamp().Equal(next.GetDeletionTimestamp())
 	}}
 	err = ctrl.NewControllerManagedBy(mgr).
