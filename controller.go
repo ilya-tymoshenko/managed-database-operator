@@ -53,6 +53,10 @@ type databaseStatus struct {
 	Message    string `json:"message,omitempty"`
 }
 
+func (db *ManagedDatabase) externalName() string {
+	return db.Name + "-" + string(db.UID)
+}
+
 func (db *ManagedDatabase) DeepCopyObject() runtime.Object {
 	out := *db
 	db.ObjectMeta.DeepCopyInto(&out.ObjectMeta)
@@ -119,14 +123,18 @@ func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Resu
 		return ctrl.Result{}, err
 	}
 
-	created, err := r.api.create(ctx, db.Name, db.Spec)
+	name := db.externalName()
+	created, err := r.api.create(ctx, name, db.Spec)
 	var next databaseStatus
 	switch {
 	case err == nil:
-		ctrl.LoggerFrom(ctx).Info("Created database", "id", created.ID)
+		ctrl.LoggerFrom(ctx).Info("Created database", "id", created.ID, "externalName", name)
 		next = databaseStatus{State: stateProvisioning, ExternalID: created.ID}
-		if created.Name == db.Name {
+		if created.Name == name {
 			next.Engine, next.SizeGB = created.Engine, created.SizeGB
+		} else {
+			next.State = stateCreateUnknown
+			next.Message = "Unexpected name in create response. Verifying the returned ID."
 		}
 	case canRetryCreate(err):
 		next = databaseStatus{State: statePending, Message: "Provisioner unavailable. Retrying."}
@@ -206,8 +214,8 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 		}
 		return r.report(ctx, db, next, retryDelay)
 	}
-	if actual.Name != db.Name {
-		return r.block(ctx, db, fmt.Sprintf("ID %s belongs to %q, expected %q. Check the ID before proceeding.", id, actual.Name, db.Name))
+	if expected := db.externalName(); actual.Name != expected {
+		return r.block(ctx, db, fmt.Sprintf("ID %s belongs to %q, expected %q. Check the ID before proceeding.", id, actual.Name, expected))
 	}
 
 	next := databaseStatus{ExternalID: id, Engine: actual.Engine, SizeGB: actual.SizeGB}

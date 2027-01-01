@@ -1,6 +1,7 @@
 package main
 
 import (
+	"encoding/json"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -23,7 +24,7 @@ func testAPI(t *testing.T, handler http.HandlerFunc) *provisioner {
 
 func testController(status databaseStatus) (*reconciler, *ManagedDatabase) {
 	db := &ManagedDatabase{
-		ObjectMeta: ctrl.ObjectMeta{Name: "orders", Namespace: "default"},
+		ObjectMeta: ctrl.ObjectMeta{Name: "orders", Namespace: "default", UID: "uid-1"},
 		Spec:       databaseSpec{Engine: "postgres", SizeGB: 20},
 		Status:     status,
 	}
@@ -104,12 +105,16 @@ func TestCreateRetriesAfter503(t *testing.T) {
 		if req.Method != http.MethodPost || req.URL.Path != "/databases" {
 			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 		}
+		var body database
+		if err := json.NewDecoder(req.Body).Decode(&body); err != nil || body.Name != "orders-uid-1" {
+			t.Errorf("unexpected create name %q, err=%v", body.Name, err)
+		}
 		if posts.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
 		}
 		w.WriteHeader(http.StatusCreated)
-		fmt.Fprint(w, `{"id":"db-1","state":"PROVISIONING"}`)
+		fmt.Fprint(w, `{"id":"db-1","name":"orders-uid-1","engine":"postgres","sizeGB":20,"state":"PROVISIONING"}`)
 	})
 	if reconcileOnce(t, r, db).RequeueAfter <= 0 {
 		t.Fatal("expected a delayed retry")
@@ -128,7 +133,7 @@ func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 	r, db := testController(databaseStatus{State: stateReady, ExternalID: "db-1"})
 	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodGet && req.URL.Path == "/databases/db-1" {
-			fmt.Fprint(w, `{"id":"db-1","name":"orders","engine":"postgres","sizeGB":20,"state":"PROVISIONING"}`)
+			fmt.Fprint(w, `{"id":"db-1","name":"orders-uid-1","engine":"postgres","sizeGB":20,"state":"PROVISIONING"}`)
 			return
 		}
 		if req.Method != http.MethodDelete || req.URL.Path != "/databases/db-1" {
@@ -153,13 +158,13 @@ func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 	}
 }
 
-func TestForeignIDBlocksRecoveryAndDeletion(t *testing.T) {
+func TestDifferentUIDBlocksRecoveryAndDeletion(t *testing.T) {
 	r, db := testController(databaseStatus{State: stateCreateUnknown, ExternalID: "db-2"})
 	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodGet {
 			t.Errorf("unexpected %s during recovery", req.Method)
 		}
-		fmt.Fprint(w, `{"id":"db-2","name":"payments","engine":"postgres","sizeGB":20,"state":"READY","endpoint":"payments:5432"}`)
+		fmt.Fprint(w, `{"id":"db-2","name":"orders-uid-2","engine":"postgres","sizeGB":20,"state":"READY","endpoint":"db-2:5432"}`)
 	})
 	key := client.ObjectKeyFromObject(db)
 	reconcileOnce(t, r, db)
