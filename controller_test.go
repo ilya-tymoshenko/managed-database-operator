@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"sync/atomic"
 	"syscall"
 	"testing"
@@ -175,6 +176,34 @@ func TestCreateIDSurvivesStatusWriteFailures(t *testing.T) {
 	}
 	if posts.Load() != 1 || db.Status.ExternalID != "db-1" || db.Status.State != stateProvisioning {
 		t.Fatalf("posts=%d status=%+v", posts.Load(), db.Status)
+	}
+}
+
+func TestReadyKeepsObservedSizeAfterEdit(t *testing.T) {
+	r, db := testController(databaseStatus{State: stateProvisioning, ExternalID: "db-1"})
+	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet || req.URL.Path != "/databases/db-1" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
+		fmt.Fprint(w, `{"id":"db-1","name":"orders-uid-1","engine":"postgres","sizeGB":20,"state":"READY","endpoint":"db-1:5432"}`)
+	})
+	key := client.ObjectKeyFromObject(db)
+	for _, size := range []int{20, 50, 20} {
+		if db.Spec.SizeGB != size {
+			db.Spec.SizeGB = size
+			if err := r.Update(t.Context(), db); err != nil {
+				t.Fatal(err)
+			}
+		}
+		reconcileOnce(t, r, db)
+		if err := r.Get(t.Context(), key, db); err != nil {
+			t.Fatal(err)
+		}
+		s := db.Status
+		if s.State != stateReady || s.Endpoint != "db-1:5432" || s.SizeGB != 20 ||
+			strings.Contains(s.Message, "50 GB") != (size == 50) {
+			t.Fatalf("requested=%d status=%+v", size, s)
+		}
 	}
 }
 

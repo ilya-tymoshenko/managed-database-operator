@@ -6,8 +6,6 @@ import (
 	"log/slog"
 
 	"github.com/go-logr/logr"
-	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
-	"k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/builder"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -15,14 +13,6 @@ import (
 	metrics "sigs.k8s.io/controller-runtime/pkg/metrics/server"
 	"sigs.k8s.io/controller-runtime/pkg/predicate"
 )
-
-func databaseScheme() *runtime.Scheme {
-	scheme := runtime.NewScheme()
-	gv := ctrl.GroupVersion{Group: "demo.example.com", Version: "v1alpha1"}
-	scheme.AddKnownTypes(gv, &ManagedDatabase{})
-	metav1.AddToGroupVersion(scheme, gv)
-	return scheme
-}
 
 func main() {
 	address := flag.String("api", "http://localhost:8080", "Provisioning API URL without a path")
