@@ -7,12 +7,14 @@ Only the writer that wins the Kubernetes `resourceVersion` check can send
 the request. A dial failure or this provider's pre-processing 503 permits
 a retry after recording `Pending`.
 
-After a 201, the controller logs the ID and retries saving it for up to
-10 seconds. A longer outage can leave the ID only in logs. A 500, a lost
-response or a later reconcile with `Creating` and no ID leads to
-`CreateUnknown`. A crash before POST can leave no database. A crash after
-POST can leave an unreachable one. Blocking here prevents a duplicate
-as long as the status survives and the provider honors its 503 contract.
+After a 201, the controller logs the ID and writes it to status. If the
+write fails, it keeps the result in memory. The work queue retries with
+backoff while the same resource UID exists. The 10-second timeout applies
+to one write. A restart loses any unsaved result.
+
+A lost response, a 500 or an interrupted `Creating` with no known ID
+leads to `CreateUnknown`. Blocking another POST prevents duplicates
+but can leave a database that needs manual recovery.
 
 ## b. Which provider change would help?
 
@@ -25,10 +27,11 @@ Existing clients could adopt the header incrementally.
 
 ## c. How long should deletion wait?
 
-Keep the finalizer while cleanup is uncertain. Check the name before
-DELETE and retry transient failures every five seconds. A 204 or confirmed
-absence of a known ID completes cleanup. An unverified recovery ID that
-is missing or names another database blocks deletion. Waiting keeps
+Keep the finalizer while cleanup is uncertain. Before DELETE, verify
+`<name>-<uid>` to distinguish resources that share a name. The provider
+still accepts duplicate full names. Retry transient failures every five
+seconds. A 204 or confirmed absence of a known ID completes cleanup.
+A missing or mismatched recovery ID blocks deletion. Waiting keeps
 potentially orphaned data visible for investigation.
 
 ## d. What if the spec changes?

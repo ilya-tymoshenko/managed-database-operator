@@ -4,8 +4,10 @@ We would much rather see 200 lines you can defend than 2000 you cannot.
 
 The Go controller watches `ManagedDatabase` resources in all namespaces of
 the current cluster. It records each creation attempt in Kubernetes before
-calling the provider, then follows the database by ID. A finalizer keeps
-the resource visible until cleanup is confirmed.
+calling the provider, then follows the database by ID. The provider name
+includes the resource UID, so two resources called `orders` in different
+namespaces or created at different times have distinct external names.
+A finalizer keeps the resource visible until cleanup is confirmed.
 
 [Run locally](#run-locally) · [Recover a blocked request](#recover-a-blocked-request) · [Design decisions](DECISIONS.md) · [Assignment](#what-you-are-building)
 
@@ -40,15 +42,25 @@ different address before creating resources.
 
 ## Recover a blocked request
 
-For `CreateUnknown`, stop all controller instances. Check the resource,
-controller logs and provider records. In this demo a human can also use
-[diagnostics](provisioner/README.md#diagnostics). Names can repeat, so a
-matching name alone cannot establish ownership. If in doubt, keep the
-resource blocked and contact the provider. Both commands below check that
-the resource is still in `CreateUnknown`. Choose only the confirmed case.
+If Kubernetes goes down after creation, keep the controller running.
+It holds the returned ID in memory and retries the status write when
+Kubernetes is reachable. Restarting before the write succeeds loses that copy.
+
+If `CreateUnknown` persists, stop all controller instances. Compare the
+expected external name below with the controller logs and provider records.
+In this demo a human can also use [diagnostics](provisioner/README.md#diagnostics).
+
+```sh
+kubectl get manageddatabase orders -o jsonpath='{.metadata.name}{"-"}{.metadata.uid}{"\n"}'
+```
+
+The provider allows duplicate names, even with a UID suffix. Verify the ID
+before proceeding. The controller blocks names without the expected UID,
+including older databases named simply `orders`. If in doubt, keep the
+resource blocked and contact the provider. Choose only the confirmed case.
 
 **The provider confirms the ID.** Replace the placeholder with that ID.
-On restart the controller checks the name before using the database.
+On restart the controller checks the full external name before using the database.
 A pending deletion will delete it.
 
 ```sh
