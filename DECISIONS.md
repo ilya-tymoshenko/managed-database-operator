@@ -7,9 +7,11 @@ that wins the `resourceVersion` check may POST. A lost response, HTTP 500 or
 a restart in `Creating` without an ID leads to `CreateUnknown`. Blocking a
 second POST prevents duplicates but can require manual recovery.
 
-A dial failure or the provider's pre-processing 503 allows a retry after
-recording `Pending`. Retry that write only on a conflict or dial failure.
-A lost acknowledgement could mean `Pending` already enabled another POST.
+After a dial failure or HTTP 503, the controller records `Pending` before
+retrying POST. This provider returns 503 only before processing a request.
+A proxy returning 503 after creation could trigger a duplicate. Retry the
+`Pending` write only on a conflict or dial failure. A lost acknowledgement
+could mean `Pending` already enabled another POST.
 
 After a 201, the controller logs the ID and retries saving it with backoff
 for the same UID. Each write gets 10 seconds. A restart loses the in-memory

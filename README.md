@@ -17,6 +17,9 @@ Use Go 1.26+, Docker, kind and kubectl. From the repository root, run
 `make up` once. Skip it if the services are running, since it replaces
 the in-memory provider. Check that the current context is `kind-take-home`.
 
+Run one controller instance per cluster. It watches all namespaces and
+does not use leader election.
+
 ```sh
 make check
 kubectl apply -f config/crd.yaml
