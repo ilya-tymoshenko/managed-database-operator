@@ -60,9 +60,9 @@ func (e apiError) Error() string {
 	return fmt.Sprintf("provisioner returned HTTP %d (%s)", e, http.StatusText(int(e)))
 }
 
-func canRetryCreate(err error) bool {
+func isDialError(err error) bool {
 	var op *net.OpError
-	return err == apiError(http.StatusServiceUnavailable) || (errors.As(err, &op) && op.Op == "dial")
+	return errors.As(err, &op) && op.Op == "dial"
 }
 
 func (p *provisioner) create(ctx context.Context, name string, spec databaseSpec) (database, error) {

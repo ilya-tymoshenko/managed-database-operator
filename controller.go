@@ -154,7 +154,7 @@ func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Resu
 			next.State = stateCreateUnknown
 			next.Message = "Unexpected name in create response. Verifying the returned ID."
 		}
-	case canRetryCreate(err):
+	case err == apiError(http.StatusServiceUnavailable) || isDialError(err):
 		next = databaseStatus{State: statePending, Message: "Provisioner unavailable. Retrying."}
 	case err == apiError(http.StatusBadRequest):
 		next = databaseStatus{State: stateFailed, Message: err.Error()}
@@ -171,9 +171,9 @@ func (r *reconciler) saveCreateResult(ctx context.Context, db *ManagedDatabase, 
 	defer cancel()
 
 	if err := r.setStatus(ctx, db, next); err != nil {
-		// Replaying an uncertain Pending write could authorize a second POST.
-		// A conflict guarantees the write failed. The same ID is safe to retry.
-		if next.ExternalID != "" || apierrors.IsConflict(err) {
+		// A lost Pending acknowledgement may already have enabled another POST.
+		// Only replay it when the write failed before it could take effect.
+		if next.ExternalID != "" || apierrors.IsConflict(err) || isDialError(err) {
 			r.unsaved.Store(client.ObjectKeyFromObject(db), createResult{uid: db.UID, status: next})
 		}
 		return ctrl.Result{}, err

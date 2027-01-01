@@ -4,10 +4,12 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"slices"
 	"sync/atomic"
+	"syscall"
 	"testing"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -49,6 +51,18 @@ func reconcileOnce(t *testing.T, r *reconciler, db *ManagedDatabase) ctrl.Result
 		t.Fatal(err)
 	}
 	return result
+}
+
+func failStatusWrites(r *reconciler, state string, count int, err error) {
+	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
+		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
+			if count > 0 && obj.(*ManagedDatabase).Status.State == state {
+				count--
+				return err
+			}
+			return c.SubResource(sub).Update(ctx, obj, opts...)
+		},
+	})
 }
 
 func TestCreateRequiresDurableMarker(t *testing.T) {
@@ -104,7 +118,7 @@ func TestCreateRequiresDurableMarker(t *testing.T) {
 	})
 }
 
-func TestCreateRetriesAfter503(t *testing.T) {
+func TestCreateRetriesAfter503AndRefusedStatusWrite(t *testing.T) {
 	var posts atomic.Int32
 	r, db := testController(databaseStatus{})
 	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
@@ -122,11 +136,17 @@ func TestCreateRetriesAfter503(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprint(w, `{"id":"db-1","name":"orders-uid-1","engine":"postgres","sizeGB":20,"state":"PROVISIONING"}`)
 	})
-	if reconcileOnce(t, r, db).RequeueAfter <= 0 {
-		t.Fatal("expected a delayed retry")
+	key := client.ObjectKeyFromObject(db)
+	refused := &net.OpError{Op: "dial", Err: syscall.ECONNREFUSED}
+	failStatusWrites(r, statePending, 1, refused)
+	if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); err != refused {
+		t.Fatalf("expected a refused status write, got %v", err)
+	}
+	if reconcileOnce(t, r, db).RequeueAfter <= 0 || posts.Load() != 1 {
+		t.Fatal("expected to save Pending before retrying the POST")
 	}
 	reconcileOnce(t, r, db)
-	if err := r.Get(t.Context(), client.ObjectKeyFromObject(db), db); err != nil {
+	if err := r.Get(t.Context(), key, db); err != nil {
 		t.Fatal(err)
 	}
 	if posts.Load() != 2 || db.Status.ExternalID != "db-1" {
@@ -142,23 +162,13 @@ func TestCreateIDSurvivesStatusWriteFailures(t *testing.T) {
 		w.WriteHeader(http.StatusCreated)
 		fmt.Fprint(w, `{"id":"db-1","name":"orders-uid-1","engine":"postgres","sizeGB":20}`)
 	})
-	unavailable := true
-	r.Client = interceptor.NewClient(r.Client.(client.WithWatch), interceptor.Funcs{
-		SubResourceUpdate: func(ctx context.Context, c client.Client, sub string, obj client.Object, opts ...client.SubResourceUpdateOption) error {
-			if unavailable && obj.(*ManagedDatabase).Status.ExternalID != "" {
-				return apierrors.NewServiceUnavailable("cannot save ID")
-			}
-			return c.SubResource(sub).Update(ctx, obj, opts...)
-		},
-	})
-
+	failStatusWrites(r, stateProvisioning, 2, apierrors.NewServiceUnavailable("cannot save ID"))
 	key := client.ObjectKeyFromObject(db)
 	for range 2 {
 		if _, err := r.Reconcile(t.Context(), ctrl.Request{NamespacedName: key}); !apierrors.IsServiceUnavailable(err) {
 			t.Fatalf("expected a failed status write, got %v", err)
 		}
 	}
-	unavailable = false
 	reconcileOnce(t, r, db)
 	if err := r.Get(t.Context(), key, db); err != nil {
 		t.Fatal(err)
