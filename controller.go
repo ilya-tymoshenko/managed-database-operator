@@ -165,6 +165,13 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 	default:
 		return ctrl.Result{}, fmt.Errorf("unexpected database state %q", actual.State)
 	}
+	if err == nil && db.Spec != actual.databaseSpec {
+		if next.Message != "" {
+			next.Message += " "
+		}
+		next.Message += fmt.Sprintf("Requested %s %d GB, actual %s %d GB. Changes are unsupported.",
+			db.Spec.Engine, db.Spec.SizeGB, actual.Engine, actual.SizeGB)
+	}
 	return ctrl.Result{RequeueAfter: delay}, r.setStatus(ctx, db, next)
 }
 
