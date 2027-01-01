@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"sync/atomic"
 	"testing"
 
@@ -13,11 +14,14 @@ import (
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 )
 
-func testController(t *testing.T, status databaseStatus, handler http.HandlerFunc) (*reconciler, *ManagedDatabase) {
+func testAPI(t *testing.T, handler http.HandlerFunc) *provisioner {
 	t.Helper()
 	server := httptest.NewServer(handler)
 	t.Cleanup(server.Close)
+	return newProvisioner(server.URL)
+}
 
+func testController(status databaseStatus) (*reconciler, *ManagedDatabase) {
 	db := &ManagedDatabase{
 		ObjectMeta: ctrl.ObjectMeta{Name: "orders", Namespace: "default"},
 		Spec:       databaseSpec{Engine: "postgres", SizeGB: 20},
@@ -28,7 +32,7 @@ func testController(t *testing.T, status databaseStatus, handler http.HandlerFun
 	}
 	kube := fake.NewClientBuilder().WithScheme(databaseScheme()).
 		WithStatusSubresource(db).WithObjects(db).Build()
-	return &reconciler{Client: kube, api: newProvisioner(server.URL)}, db
+	return &reconciler{Client: kube}, db
 }
 
 func reconcileOnce(t *testing.T, r *reconciler, db *ManagedDatabase) ctrl.Result {
@@ -40,7 +44,7 @@ func reconcileOnce(t *testing.T, r *reconciler, db *ManagedDatabase) ctrl.Result
 	return result
 }
 
-func TestAmbiguousCreateIsNeverRepeated(t *testing.T) {
+func TestCreateRequiresDurableMarker(t *testing.T) {
 	for _, tc := range []struct {
 		name, initialState string
 		wantPosts          int32
@@ -50,25 +54,56 @@ func TestAmbiguousCreateIsNeverRepeated(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var posts atomic.Int32
-			r, db := testController(t, databaseStatus{State: tc.initialState}, func(w http.ResponseWriter, req *http.Request) {
+			r, db := testController(databaseStatus{State: tc.initialState})
+			key := client.ObjectKeyFromObject(db)
+			r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
 				posts.Add(1)
+				var saved ManagedDatabase
+				if err := r.Get(req.Context(), key, &saved); err != nil {
+					t.Error(err)
+				}
+				if saved.Status.State != stateCreating || !slices.Contains(saved.Finalizers, finalizer) {
+					t.Errorf("POST before marker and finalizer: %+v %v", saved.Status, saved.Finalizers)
+				}
 				w.WriteHeader(http.StatusInternalServerError)
 			})
 			reconcileOnce(t, r, db)
 			reconcileOnce(t, r, db)
-			if err := r.Get(t.Context(), client.ObjectKeyFromObject(db), db); err != nil {
+			if err := r.Get(t.Context(), key, db); err != nil {
 				t.Fatal(err)
 			}
-			if posts.Load() != tc.wantPosts || db.Status.State != stateCreateUnknown || len(db.Finalizers) == 0 {
+			if posts.Load() != tc.wantPosts || db.Status.State != stateCreateUnknown || !slices.Contains(db.Finalizers, finalizer) {
 				t.Fatalf("posts=%d status=%+v finalizers=%v", posts.Load(), db.Status, db.Finalizers)
 			}
 		})
 	}
+
+	t.Run("stale writer", func(t *testing.T) {
+		r, db := testController(databaseStatus{State: statePending})
+		r.api = testAPI(t, func(http.ResponseWriter, *http.Request) {
+			t.Error("sent POST without winning the status update")
+		})
+		if err := r.Get(t.Context(), client.ObjectKeyFromObject(db), db); err != nil {
+			t.Fatal(err)
+		}
+		stale := *db
+		db.Status.State = stateCreating
+		if err := r.Status().Update(t.Context(), db); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := r.create(t.Context(), &stale); !apierrors.IsConflict(err) {
+			t.Fatalf("expected a conflict, got %v", err)
+		}
+	})
 }
 
 func TestCreateRetriesAfter503(t *testing.T) {
 	var posts atomic.Int32
-	r, db := testController(t, databaseStatus{}, func(w http.ResponseWriter, req *http.Request) {
+	r, db := testController(databaseStatus{})
+	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodPost || req.URL.Path != "/databases" {
+			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
+		}
 		if posts.Add(1) == 1 {
 			w.WriteHeader(http.StatusServiceUnavailable)
 			return
@@ -90,7 +125,8 @@ func TestCreateRetriesAfter503(t *testing.T) {
 
 func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 	var calls atomic.Int32
-	r, db := testController(t, databaseStatus{State: stateReady, ExternalID: "db-1"}, func(w http.ResponseWriter, req *http.Request) {
+	r, db := testController(databaseStatus{State: stateReady, ExternalID: "db-1"})
+	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		if req.Method == http.MethodGet && req.URL.Path == "/databases/db-1" {
 			fmt.Fprint(w, `{"id":"db-1","name":"orders","engine":"postgres","sizeGB":20,"state":"PROVISIONING"}`)
 			return
@@ -118,7 +154,8 @@ func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 }
 
 func TestForeignIDBlocksRecoveryAndDeletion(t *testing.T) {
-	r, db := testController(t, databaseStatus{State: stateCreateUnknown, ExternalID: "db-2"}, func(w http.ResponseWriter, req *http.Request) {
+	r, db := testController(databaseStatus{State: stateCreateUnknown, ExternalID: "db-2"})
+	r.api = testAPI(t, func(w http.ResponseWriter, req *http.Request) {
 		if req.Method != http.MethodGet {
 			t.Errorf("unexpected %s during recovery", req.Method)
 		}
@@ -136,7 +173,7 @@ func TestForeignIDBlocksRecoveryAndDeletion(t *testing.T) {
 		t.Fatal(err)
 	}
 	reconcileOnce(t, r, db)
-	if err := r.Get(t.Context(), key, db); err != nil || len(db.Finalizers) == 0 {
+	if err := r.Get(t.Context(), key, db); err != nil || !slices.Contains(db.Finalizers, finalizer) {
 		t.Fatalf("expected deletion to stay blocked, err=%v", err)
 	}
 }
