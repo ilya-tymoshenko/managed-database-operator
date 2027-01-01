@@ -25,7 +25,8 @@ go run .
 ```
 
 In another terminal, apply the [orders example](#what-you-are-building).
-Watch the result, inspect it and request deletion.
+The CRD limits `spec.engine` to 1–64 characters because the controller
+also copies the engine name into `status`.
 
 ```sh
 kubectl get manageddatabase -o wide -w   # Ctrl+C stops the watch

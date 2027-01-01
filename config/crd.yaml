@@ -25,6 +25,7 @@ spec:
                 engine:
                   type: string
                   minLength: 1
+                  maxLength: 64
                 sizeGB:
                   type: integer
                   minimum: 1
