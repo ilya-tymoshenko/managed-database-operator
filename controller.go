@@ -24,6 +24,7 @@ const (
 	provisioning = "Provisioning"
 	failed       = "Failed"
 	ready        = "Ready"
+	deleting     = "Deleting"
 )
 
 type ManagedDatabase struct {
@@ -62,7 +63,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !db.DeletionTimestamp.IsZero() {
-		return ctrl.Result{}, nil
+		return r.finalize(ctx, &db)
 	}
 	if controllerutil.AddFinalizer(&db, finalizer) {
 		if err := r.Update(ctx, &db); err != nil {
@@ -165,4 +166,32 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 		return ctrl.Result{}, fmt.Errorf("unexpected database state %q", actual.State)
 	}
 	return ctrl.Result{RequeueAfter: delay}, r.setStatus(ctx, db, next)
+}
+
+func (r *reconciler) finalize(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
+	if !controllerutil.ContainsFinalizer(db, finalizer) {
+		return ctrl.Result{}, nil
+	}
+
+	status := db.Status
+	if status.ExternalID != "" {
+		if status.State != deleting {
+			status = databaseStatus{State: deleting, ExternalID: status.ExternalID}
+			if err := r.setStatus(ctx, db, status); err != nil {
+				return ctrl.Result{}, err
+			}
+		}
+		err := r.api.delete(ctx, status.ExternalID)
+		if err != nil && err != apiError(http.StatusNotFound) {
+			status.Message = "External deletion failed. Retrying."
+			return ctrl.Result{RequeueAfter: retryDelay}, r.setStatus(ctx, db, status)
+		}
+	} else if status.State == creating || status.State == unknown {
+		status.State = unknown
+		status.Message = "Deletion blocked. Verify creation with the provider and recover the database ID."
+		return ctrl.Result{}, r.setStatus(ctx, db, status)
+	}
+
+	controllerutil.RemoveFinalizer(db, finalizer)
+	return ctrl.Result{}, r.Update(ctx, db)
 }
