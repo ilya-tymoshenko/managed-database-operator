@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 
 	apierrors "k8s.io/apimachinery/pkg/api/errors"
@@ -46,6 +47,8 @@ type databaseSpec struct {
 type databaseStatus struct {
 	State      string `json:"state,omitempty"`
 	ExternalID string `json:"externalID,omitempty"`
+	Engine     string `json:"engine,omitempty"`
+	SizeGB     int    `json:"sizeGB,omitempty"`
 	Endpoint   string `json:"endpoint,omitempty"`
 	Message    string `json:"message,omitempty"`
 }
@@ -122,6 +125,9 @@ func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Resu
 	case err == nil:
 		ctrl.LoggerFrom(ctx).Info("Created database", "id", created.ID)
 		next = databaseStatus{State: stateProvisioning, ExternalID: created.ID}
+		if created.Name == db.Name {
+			next.Engine, next.SizeGB = created.Engine, created.SizeGB
+		}
 	case canRetryCreate(err):
 		next = databaseStatus{State: statePending, Message: "Provisioner unavailable. Retrying."}
 	case err == apiError(http.StatusBadRequest):
@@ -179,52 +185,56 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 	actual, err := r.api.get(ctx, id)
 	deleting := !db.DeletionTimestamp.IsZero()
 	unverified := db.Status.State == stateCreateUnknown || db.Status.State == stateCreating
-	next := databaseStatus{ExternalID: id}
-	delay := refreshInterval
-
-	switch {
-	case err == apiError(http.StatusNotFound):
+	if err == apiError(http.StatusNotFound) {
 		if unverified {
 			return r.block(ctx, db, "Recovery ID was not found. Verify the ID with the provider.")
 		}
 		if deleting {
 			return r.finishDeletion(ctx, db)
 		}
-		next.State = stateFailed
-		next.Message = "External database no longer exists."
-	case err != nil:
-		next = db.Status
+		next := databaseStatus{State: stateFailed, ExternalID: id, Message: "External database no longer exists."}
+		return r.report(ctx, db, next, refreshInterval)
+	}
+	if err != nil {
+		next := db.Status
 		next.Message = "Cannot refresh database. Showing last known state, retrying."
 		if deleting {
 			next.Message = "Cannot verify the database before deletion. Retrying."
 			if !unverified {
-				next.State = stateDeleting
-				next.Endpoint = ""
+				next.State, next.Endpoint = stateDeleting, ""
 			}
 		}
-		delay = retryDelay
-	case actual.Name != db.Name:
+		return r.report(ctx, db, next, retryDelay)
+	}
+	if actual.Name != db.Name {
 		return r.block(ctx, db, fmt.Sprintf("ID %s belongs to %q, expected %q. Check the ID before proceeding.", id, actual.Name, db.Name))
-	case deleting:
-		return r.deleteDatabase(ctx, db)
-	case actual.State == "PROVISIONING":
+	}
+
+	next := databaseStatus{ExternalID: id, Engine: actual.Engine, SizeGB: actual.SizeGB}
+	if deleting {
+		return r.deleteDatabase(ctx, db, next)
+	}
+	switch actual.State {
+	case "PROVISIONING":
 		next.State = stateProvisioning
-		delay = retryDelay
-	case actual.State == "READY":
+		return r.report(ctx, db, next, retryDelay)
+	case "READY":
 		next.State = stateReady
 		next.Endpoint = actual.Endpoint
-	case actual.State == "FAILED":
+	case "FAILED":
 		next.State = stateFailed
 		next.Message = "Provisioner failed to create the database."
 	default:
 		return ctrl.Result{}, fmt.Errorf("unexpected database state %q", actual.State)
 	}
-	if err == nil && db.Spec != actual.databaseSpec {
-		if next.Message != "" {
-			next.Message += " "
-		}
-		next.Message += fmt.Sprintf("Requested %s %d GB, actual %s %d GB. Changes are unsupported.",
-			db.Spec.Engine, db.Spec.SizeGB, actual.Engine, actual.SizeGB)
+	return r.report(ctx, db, next, refreshInterval)
+}
+
+func (r *reconciler) report(ctx context.Context, db *ManagedDatabase, next databaseStatus, delay time.Duration) (ctrl.Result, error) {
+	if next.Engine != "" && (db.Spec.Engine != next.Engine || db.Spec.SizeGB != next.SizeGB) {
+		warning := fmt.Sprintf("Requested %s %d GB, actual %s %d GB. Changes are unsupported.",
+			db.Spec.Engine, db.Spec.SizeGB, next.Engine, next.SizeGB)
+		next.Message = strings.TrimSpace(next.Message + " " + warning)
 	}
 	if err := r.setStatus(ctx, db, next); err != nil {
 		return ctrl.Result{}, err
@@ -232,23 +242,20 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
-func (r *reconciler) deleteDatabase(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
-	status := databaseStatus{State: stateDeleting, ExternalID: db.Status.ExternalID}
+func (r *reconciler) deleteDatabase(ctx context.Context, db *ManagedDatabase, next databaseStatus) (ctrl.Result, error) {
+	next.State = stateDeleting
 	if db.Status.State != stateDeleting {
-		if err := r.setStatus(ctx, db, status); err != nil {
+		if err := r.setStatus(ctx, db, next); err != nil {
 			return ctrl.Result{}, err
 		}
 	}
 
-	err := r.api.delete(ctx, status.ExternalID)
+	err := r.api.delete(ctx, next.ExternalID)
 	if err == nil || err == apiError(http.StatusNotFound) {
 		return r.finishDeletion(ctx, db)
 	}
-	status.Message = "External deletion failed. Retrying."
-	if err := r.setStatus(ctx, db, status); err != nil {
-		return ctrl.Result{}, err
-	}
-	return ctrl.Result{RequeueAfter: retryDelay}, nil
+	next.Message = "External deletion failed. Retrying."
+	return r.report(ctx, db, next, retryDelay)
 }
 
 func (r *reconciler) finishDeletion(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {

@@ -35,6 +35,10 @@ spec:
                   type: string
                 externalID:
                   type: string
+                engine:
+                  type: string
+                sizeGB:
+                  type: integer
                 endpoint:
                   type: string
                 message:
@@ -44,10 +48,10 @@ spec:
       additionalPrinterColumns:
         - name: Engine
           type: string
-          jsonPath: .spec.engine
+          jsonPath: .status.engine
         - name: Size
           type: integer
-          jsonPath: .spec.sizeGB
+          jsonPath: .status.sizeGB
         - name: State
           type: string
           jsonPath: .status.state
@@ -57,4 +61,12 @@ spec:
         - name: Endpoint
           type: string
           jsonPath: .status.endpoint
+          priority: 1
+        - name: RequestedEngine
+          type: string
+          jsonPath: .spec.engine
+          priority: 1
+        - name: RequestedSize
+          type: integer
+          jsonPath: .spec.sizeGB
           priority: 1
