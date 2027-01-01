@@ -2,48 +2,77 @@
 
 We would much rather see 200 lines you can defend than 2000 you cannot.
 
-## Run the operator
+The Go controller watches `ManagedDatabase` resources in all namespaces of
+the current cluster. It records each creation attempt in Kubernetes before
+calling the provider, then follows the database by ID. A finalizer keeps
+the resource visible until cleanup is confirmed.
 
-Use Go 1.26 or newer, Docker, kind and kubectl. From the repository root:
+[Run locally](#run-locally) · [Recover a blocked request](#recover-a-blocked-request) · [Design decisions](DECISIONS.md) · [Assignment](#what-you-are-building)
+
+## Run locally
+
+Use Go 1.26+, Docker, kind and kubectl. From the repository root, run
+`make up` once. Skip it if the services are running, since it replaces
+the in-memory provider. Check that the current context is `kind-take-home`.
 
 ```sh
-make up              # first start only, rerunning replaces the in-memory API
 make check
 kubectl apply -f config/crd.yaml
 kubectl wait --for=condition=Established crd/manageddatabases.demo.example.com
 go run .
 ```
 
-If the cluster and API are already up, skip `make up` and check that the
-current context is `kind-take-home`. The operator watches all namespaces.
-Use `go run . -api http://localhost:8081` for a different provider address.
-
-In a second terminal, apply the `orders` example below, then run:
+In another terminal, apply the [orders example](#what-you-are-building).
+Watch the result, inspect it and request deletion.
 
 ```sh
-kubectl get manageddatabase -o wide -w   # Ctrl+C to stop watching
+kubectl get manageddatabase -o wide -w   # Ctrl+C stops the watch
 kubectl describe manageddatabase orders
 kubectl delete manageddatabase orders --wait=false
 go test ./...
 ```
 
-Keep the controller running through deletion. `SIZE` is the requested size.
-Check `status.message` for changes the provider cannot apply.
+Keep the controller running through deletion. `ENGINE` and `SIZE` show the
+last confirmed values. Wide output adds the endpoint and requested values.
+Check `status.message` for unsupported changes or stale observations.
+The provider defaults to `http://localhost:8080`. Use `-api` to select a
+different address before creating resources.
 
-**If you see `CreateUnknown`**, stop the controller. The provider cannot
-look up a lost ID by name. For this demo, check the [diagnostic endpoint](provisioner/README.md#diagnostics)
-and provider logs. Only patch a verified ID belonging to this request.
-Restarting with a pending deletion will delete that database.
+## Recover a blocked request
+
+For `CreateUnknown`, stop all controller instances. Check the resource,
+controller logs and provider records. In this demo a human can also use
+[diagnostics](provisioner/README.md#diagnostics). Names can repeat, so a
+matching name alone cannot establish ownership. If in doubt, keep the
+resource blocked and contact the provider. Both commands below check that
+the resource is still in `CreateUnknown`. Choose only the confirmed case.
+
+**The provider confirms the ID.** Replace the placeholder with that ID.
+On restart the controller checks the name before using the database.
+A pending deletion will delete it.
 
 ```sh
-kubectl patch manageddatabase orders --subresource=status --type=merge \
-  -p '{"status":{"externalID":"<verified-id>"}}'
+kubectl patch manageddatabase orders --subresource=status --type=json -p='[
+  {"op":"test","path":"/status/state","value":"CreateUnknown"},
+  {"op":"add","path":"/status/externalID","value":"<verified-id>"}
+]'
 ```
 
-Restart with `go run .` to resume. If ownership is uncertain, leave the
-resource blocked and ask the provider to investigate.
+**The provider confirms that no database was created and no request is
+still in flight.** Only then allow a new attempt. A single failed lookup
+does not establish this. If deletion is pending, the controller will
+release its finalizer without creating anything.
 
-See [DECISIONS.md](DECISIONS.md) for retry and deletion policies.
+```sh
+kubectl patch manageddatabase orders --subresource=status --type=json -p='[
+  {"op":"test","path":"/status/state","value":"CreateUnknown"},
+  {"op":"replace","path":"/status","value":{"state":"Pending"}}
+]'
+```
+
+Restart with `go run .` using the same provider address.
+
+---
 
 ## What you are building
 
