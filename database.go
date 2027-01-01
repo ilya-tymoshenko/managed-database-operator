@@ -1,0 +1,92 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net/http"
+	"net/url"
+	"strings"
+	"time"
+)
+
+type database struct {
+	databaseSpec
+	ID       string `json:"id"`
+	State    string `json:"state"`
+	Endpoint string `json:"endpoint"`
+}
+
+type provisioner struct {
+	baseURL string
+	client  http.Client
+}
+
+func newProvisioner(baseURL string) *provisioner {
+	return &provisioner{
+		baseURL: strings.TrimRight(baseURL, "/") + "/databases",
+		client: http.Client{
+			Timeout: 5 * time.Second,
+			// A redirect could replay a non-idempotent POST.
+			CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
+		},
+	}
+}
+
+type apiError int
+
+func (e apiError) Error() string {
+	return fmt.Sprintf("provisioner returned HTTP %d (%s)", e, http.StatusText(int(e)))
+}
+
+func (p *provisioner) create(ctx context.Context, name string, spec databaseSpec) (database, error) {
+	body, err := json.Marshal(struct {
+		Name string `json:"name"`
+		databaseSpec
+	}{name, spec})
+	if err != nil {
+		return database{}, err
+	}
+	return p.request(ctx, http.MethodPost, p.baseURL, bytes.NewReader(body), http.StatusCreated)
+}
+
+func (p *provisioner) get(ctx context.Context, id string) (database, error) {
+	return p.request(ctx, http.MethodGet, p.baseURL+"/"+url.PathEscape(id), nil, http.StatusOK)
+}
+
+func (p *provisioner) delete(ctx context.Context, id string) error {
+	_, err := p.request(ctx, http.MethodDelete, p.baseURL+"/"+url.PathEscape(id), nil, http.StatusNoContent)
+	return err
+}
+
+func (p *provisioner) request(ctx context.Context, method, target string, body io.Reader, want int) (database, error) {
+	var db database
+	req, err := http.NewRequestWithContext(ctx, method, target, body)
+	if err != nil {
+		return db, err
+	}
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := p.client.Do(req)
+	if err != nil {
+		return db, err
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != want {
+		return db, apiError(resp.StatusCode)
+	}
+	if want == http.StatusNoContent {
+		return db, nil
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&db); err != nil {
+		return db, err
+	}
+	if db.ID == "" {
+		return db, fmt.Errorf("provisioner returned no database ID")
+	}
+	return db, nil
+}
