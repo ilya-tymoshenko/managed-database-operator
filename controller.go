@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"time"
 
+	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	"k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/client-go/util/retry"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -105,27 +106,36 @@ func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Resu
 	}
 
 	created, err := r.api.create(ctx, db.Name, db.Spec)
-	if err == nil {
-		ctrl.LoggerFrom(ctx).Info("Created database", "id", created.ID)
-		return ctrl.Result{RequeueAfter: retryDelay}, r.saveID(ctx, db, created.ID)
-	}
-
 	var op *net.OpError
+	var next databaseStatus
 	switch {
+	case err == nil:
+		ctrl.LoggerFrom(ctx).Info("Created database", "id", created.ID)
+		next = databaseStatus{State: provisioning, ExternalID: created.ID}
 	case err == apiError(http.StatusServiceUnavailable), errors.As(err, &op) && op.Op == "dial":
-		next := databaseStatus{State: pending, Message: "Provisioner unavailable. Retrying."}
-		return ctrl.Result{RequeueAfter: retryDelay}, r.setStatus(ctx, db, next)
+		next = databaseStatus{State: pending, Message: "Provisioner unavailable. Retrying."}
 	case err == apiError(http.StatusBadRequest):
-		return ctrl.Result{}, r.setStatus(ctx, db, databaseStatus{State: failed, Message: err.Error()})
+		next = databaseStatus{State: failed, Message: err.Error()}
 	default:
 		ctrl.LoggerFrom(ctx).Error(err, "Creation outcome unknown")
 		return ctrl.Result{}, r.setStatus(ctx, db, uncertainCreation())
 	}
+
+	if err := r.saveCreateResult(ctx, db, next); err != nil {
+		return ctrl.Result{}, err
+	}
+	if next.State == failed {
+		return ctrl.Result{}, nil
+	}
+	return ctrl.Result{RequeueAfter: retryDelay}, nil
 }
 
-func (r *reconciler) saveID(ctx context.Context, db *ManagedDatabase, id string) error {
-	// A spec edit or deletion may have raced the POST. Retry only the Kubernetes write.
-	return retry.OnError(retry.DefaultBackoff, func(error) bool { return ctx.Err() == nil }, func() error {
+func (r *reconciler) saveCreateResult(ctx context.Context, db *ManagedDatabase, next databaseStatus) error {
+	// Retry saving an ID, but never replay a Pending write whose outcome is unknown.
+	retryable := func(err error) bool {
+		return ctx.Err() == nil && (next.ExternalID != "" || apierrors.IsConflict(err))
+	}
+	return retry.OnError(retry.DefaultBackoff, retryable, func() error {
 		var latest ManagedDatabase
 		if err := r.Get(ctx, client.ObjectKeyFromObject(db), &latest); err != nil {
 			return err
@@ -133,7 +143,7 @@ func (r *reconciler) saveID(ctx context.Context, db *ManagedDatabase, id string)
 		if latest.UID != db.UID || latest.Status.ExternalID != "" {
 			return nil
 		}
-		return r.setStatus(ctx, &latest, databaseStatus{State: provisioning, ExternalID: id})
+		return r.setStatus(ctx, &latest, next)
 	})
 }
 
@@ -172,7 +182,10 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 		next.Message += fmt.Sprintf("Requested %s %d GB, actual %s %d GB. Changes are unsupported.",
 			db.Spec.Engine, db.Spec.SizeGB, actual.Engine, actual.SizeGB)
 	}
-	return ctrl.Result{RequeueAfter: delay}, r.setStatus(ctx, db, next)
+	if err := r.setStatus(ctx, db, next); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
 func (r *reconciler) finalize(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
@@ -191,7 +204,10 @@ func (r *reconciler) finalize(ctx context.Context, db *ManagedDatabase) (ctrl.Re
 		err := r.api.delete(ctx, status.ExternalID)
 		if err != nil && err != apiError(http.StatusNotFound) {
 			status.Message = "External deletion failed. Retrying."
-			return ctrl.Result{RequeueAfter: retryDelay}, r.setStatus(ctx, db, status)
+			if err := r.setStatus(ctx, db, status); err != nil {
+				return ctrl.Result{}, err
+			}
+			return ctrl.Result{RequeueAfter: retryDelay}, nil
 		}
 	} else if status.State == creating || status.State == unknown {
 		status.State = unknown
