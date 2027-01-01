@@ -91,6 +91,10 @@ func TestCreateRetriesAfter503(t *testing.T) {
 func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 	var calls atomic.Int32
 	r, db := testController(t, databaseStatus{State: stateReady, ExternalID: "db-1"}, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method == http.MethodGet && req.URL.Path == "/databases/db-1" {
+			fmt.Fprint(w, `{"id":"db-1","name":"orders","engine":"postgres","sizeGB":20,"state":"PROVISIONING"}`)
+			return
+		}
 		if req.Method != http.MethodDelete || req.URL.Path != "/databases/db-1" {
 			t.Errorf("unexpected request %s %s", req.Method, req.URL.Path)
 		}
@@ -110,5 +114,29 @@ func TestDeletionWaitsForConfirmedAbsence(t *testing.T) {
 	err := r.Get(t.Context(), client.ObjectKeyFromObject(db), db)
 	if !apierrors.IsNotFound(err) || calls.Load() != 2 {
 		t.Fatalf("delete calls=%d, get error=%v", calls.Load(), err)
+	}
+}
+
+func TestForeignIDBlocksRecoveryAndDeletion(t *testing.T) {
+	r, db := testController(t, databaseStatus{State: stateCreateUnknown, ExternalID: "db-2"}, func(w http.ResponseWriter, req *http.Request) {
+		if req.Method != http.MethodGet {
+			t.Errorf("unexpected %s during recovery", req.Method)
+		}
+		fmt.Fprint(w, `{"id":"db-2","name":"payments","engine":"postgres","sizeGB":20,"state":"READY","endpoint":"payments:5432"}`)
+	})
+	key := client.ObjectKeyFromObject(db)
+	reconcileOnce(t, r, db)
+	if err := r.Get(t.Context(), key, db); err != nil {
+		t.Fatal(err)
+	}
+	if db.Status.State != stateCreateUnknown || db.Status.Endpoint != "" {
+		t.Fatalf("adopted a different database: %+v", db.Status)
+	}
+	if err := r.Delete(t.Context(), db); err != nil {
+		t.Fatal(err)
+	}
+	reconcileOnce(t, r, db)
+	if err := r.Get(t.Context(), key, db); err != nil || len(db.Finalizers) == 0 {
+		t.Fatalf("expected deletion to stay blocked, err=%v", err)
 	}
 }

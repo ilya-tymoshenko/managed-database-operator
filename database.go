@@ -19,6 +19,7 @@ const requestTimeout = 5 * time.Second
 type database struct {
 	databaseSpec
 	ID       string `json:"id"`
+	Name     string `json:"name"`
 	State    string `json:"state"`
 	Endpoint string `json:"endpoint"`
 }
@@ -66,7 +67,7 @@ func (p *provisioner) get(ctx context.Context, id string) (database, error) {
 	if err != nil {
 		return database{}, err
 	}
-	if db.ID != id || db.Engine == "" || db.SizeGB <= 0 || (db.State == "READY" && db.Endpoint == "") {
+	if db.ID != id || db.Name == "" || db.Engine == "" || db.SizeGB <= 0 || (db.State == "READY" && db.Endpoint == "") {
 		return database{}, fmt.Errorf("invalid provisioner response for %s", id)
 	}
 	return db, nil

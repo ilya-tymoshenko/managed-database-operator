@@ -67,9 +67,18 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		return ctrl.Result{}, client.IgnoreNotFound(err)
 	}
 	if !db.DeletionTimestamp.IsZero() {
-		return r.finalize(ctx, &db)
-	}
-	if controllerutil.AddFinalizer(&db, finalizer) {
+		if !controllerutil.ContainsFinalizer(&db, finalizer) {
+			return ctrl.Result{}, nil
+		}
+		if db.Status.ExternalID == "" {
+			switch db.Status.State {
+			case "", statePending, stateFailed:
+				return r.finishDeletion(ctx, &db)
+			default:
+				return r.block(ctx, &db, "Deletion blocked. Verify creation with the provider.")
+			}
+		}
+	} else if controllerutil.AddFinalizer(&db, finalizer) {
 		if err := r.Update(ctx, &db); err != nil {
 			return ctrl.Result{}, err
 		}
@@ -81,7 +90,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 	case "", statePending:
 		return r.create(ctx, &db)
 	case stateCreating:
-		return ctrl.Result{}, r.setStatus(ctx, &db, uncertainCreation())
+		return r.block(ctx, &db, "Creation was interrupted. Verify the outcome with the provider.")
 	default:
 		return ctrl.Result{}, nil
 	}
@@ -95,11 +104,10 @@ func (r *reconciler) setStatus(ctx context.Context, db *ManagedDatabase, next da
 	return r.Status().Update(ctx, db)
 }
 
-func uncertainCreation() databaseStatus {
-	return databaseStatus{
-		State:   stateCreateUnknown,
-		Message: "Creation may have succeeded. Verify the database with the provider before taking further action.",
-	}
+func (r *reconciler) block(ctx context.Context, db *ManagedDatabase, message string) (ctrl.Result, error) {
+	return ctrl.Result{}, r.setStatus(ctx, db, databaseStatus{
+		State: stateCreateUnknown, ExternalID: db.Status.ExternalID, Message: message,
+	})
 }
 
 func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
@@ -120,7 +128,7 @@ func (r *reconciler) create(ctx context.Context, db *ManagedDatabase) (ctrl.Resu
 		next = databaseStatus{State: stateFailed, Message: err.Error()}
 	default:
 		ctrl.LoggerFrom(ctx).Error(err, "Creation outcome unknown")
-		return ctrl.Result{}, r.setStatus(ctx, db, uncertainCreation())
+		return r.block(ctx, db, "Creation may have succeeded. Verify the outcome with the provider.")
 	}
 
 	if err := r.saveCreateResult(ctx, db, next); err != nil {
@@ -169,17 +177,36 @@ func (r *reconciler) saveCreateResult(ctx context.Context, db *ManagedDatabase, 
 func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
 	id := db.Status.ExternalID
 	actual, err := r.api.get(ctx, id)
+	deleting := !db.DeletionTimestamp.IsZero()
+	unverified := db.Status.State == stateCreateUnknown || db.Status.State == stateCreating
 	next := databaseStatus{ExternalID: id}
 	delay := refreshInterval
 
 	switch {
 	case err == apiError(http.StatusNotFound):
+		if unverified {
+			return r.block(ctx, db, "Recovery ID was not found. Verify the ID with the provider.")
+		}
+		if deleting {
+			return r.finishDeletion(ctx, db)
+		}
 		next.State = stateFailed
 		next.Message = "External database no longer exists."
 	case err != nil:
 		next = db.Status
 		next.Message = "Cannot refresh database. Showing last known state, retrying."
+		if deleting {
+			next.Message = "Cannot verify the database before deletion. Retrying."
+			if !unverified {
+				next.State = stateDeleting
+				next.Endpoint = ""
+			}
+		}
 		delay = retryDelay
+	case actual.Name != db.Name:
+		return r.block(ctx, db, fmt.Sprintf("ID %s belongs to %q, expected %q. Check the ID before proceeding.", id, actual.Name, db.Name))
+	case deleting:
+		return r.deleteDatabase(ctx, db)
 	case actual.State == "PROVISIONING":
 		next.State = stateProvisioning
 		delay = retryDelay
@@ -205,33 +232,26 @@ func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Res
 	return ctrl.Result{RequeueAfter: delay}, nil
 }
 
-func (r *reconciler) finalize(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
-	if !controllerutil.ContainsFinalizer(db, finalizer) {
-		return ctrl.Result{}, nil
+func (r *reconciler) deleteDatabase(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
+	status := databaseStatus{State: stateDeleting, ExternalID: db.Status.ExternalID}
+	if db.Status.State != stateDeleting {
+		if err := r.setStatus(ctx, db, status); err != nil {
+			return ctrl.Result{}, err
+		}
 	}
 
-	status := db.Status
-	if status.ExternalID != "" {
-		if status.State != stateDeleting {
-			status = databaseStatus{State: stateDeleting, ExternalID: status.ExternalID}
-			if err := r.setStatus(ctx, db, status); err != nil {
-				return ctrl.Result{}, err
-			}
-		}
-		err := r.api.delete(ctx, status.ExternalID)
-		if err != nil && err != apiError(http.StatusNotFound) {
-			status.Message = "External deletion failed. Retrying."
-			if err := r.setStatus(ctx, db, status); err != nil {
-				return ctrl.Result{}, err
-			}
-			return ctrl.Result{RequeueAfter: retryDelay}, nil
-		}
-	} else if status.State == stateCreating || status.State == stateCreateUnknown {
-		status.State = stateCreateUnknown
-		status.Message = "Deletion blocked. Verify creation with the provider and recover the database ID."
-		return ctrl.Result{}, r.setStatus(ctx, db, status)
+	err := r.api.delete(ctx, status.ExternalID)
+	if err == nil || err == apiError(http.StatusNotFound) {
+		return r.finishDeletion(ctx, db)
 	}
+	status.Message = "External deletion failed. Retrying."
+	if err := r.setStatus(ctx, db, status); err != nil {
+		return ctrl.Result{}, err
+	}
+	return ctrl.Result{RequeueAfter: retryDelay}, nil
+}
 
+func (r *reconciler) finishDeletion(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
 	controllerutil.RemoveFinalizer(db, finalizer)
 	return ctrl.Result{}, r.Update(ctx, db)
 }
