@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"time"
@@ -22,6 +23,7 @@ const (
 	unknown      = "CreateUnknown"
 	provisioning = "Provisioning"
 	failed       = "Failed"
+	ready        = "Ready"
 )
 
 type ManagedDatabase struct {
@@ -68,7 +70,7 @@ func (r *reconciler) Reconcile(ctx context.Context, req ctrl.Request) (ctrl.Resu
 		}
 	}
 	if db.Status.ExternalID != "" {
-		return ctrl.Result{}, nil
+		return r.observe(ctx, &db)
 	}
 	switch db.Status.State {
 	case "", pending:
@@ -132,4 +134,35 @@ func (r *reconciler) saveID(ctx context.Context, db *ManagedDatabase, id string)
 		}
 		return r.setStatus(ctx, &latest, databaseStatus{State: provisioning, ExternalID: id})
 	})
+}
+
+func (r *reconciler) observe(ctx context.Context, db *ManagedDatabase) (ctrl.Result, error) {
+	id := db.Status.ExternalID
+	actual, err := r.api.get(ctx, id)
+	next := databaseStatus{ExternalID: id}
+	delay := 30 * time.Second
+
+	switch {
+	case err == apiError(http.StatusNotFound):
+		next.State = failed
+		next.Message = "External database no longer exists."
+	case err != nil:
+		next = db.Status
+		next.Message = "Cannot refresh database. Showing last known state, retrying."
+		delay = retryDelay
+	case actual.ID != id:
+		return ctrl.Result{}, fmt.Errorf("requested %s, received %s", id, actual.ID)
+	case actual.State == "PROVISIONING":
+		next.State = provisioning
+		delay = retryDelay
+	case actual.State == "READY":
+		next.State = ready
+		next.Endpoint = actual.Endpoint
+	case actual.State == "FAILED":
+		next.State = failed
+		next.Message = "Provisioner failed to create the database."
+	default:
+		return ctrl.Result{}, fmt.Errorf("unexpected database state %q", actual.State)
+	}
+	return ctrl.Result{RequeueAfter: delay}, r.setStatus(ctx, db, next)
 }

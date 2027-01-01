@@ -54,3 +54,7 @@ spec:
         - name: Age
           type: date
           jsonPath: .metadata.creationTimestamp
+        - name: Endpoint
+          type: string
+          jsonPath: .status.endpoint
+          priority: 1
